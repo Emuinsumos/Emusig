@@ -1,10 +1,16 @@
 import { useState, useEffect, useCallback, useRef } from "react";
 import { initializeApp }                        from "firebase/app";
-import { getDatabase, ref, set, update, get, onValue, off, query, orderByChild, startAt, onChildAdded, onChildChanged, onChildRemoved } from "firebase/database";
+import { getDatabase, ref, set, update, get, runTransaction, onValue, off, query, orderByChild, startAt, onChildAdded, onChildChanged, onChildRemoved } from "firebase/database";
 import { getAuth, signInAnonymously, onAuthStateChanged } from "firebase/auth";
 import * as XLSX from "xlsx";
 import { jsPDF } from "jspdf";
 import Calibres, { InstrumentosOperador, AvisoSolicitudes } from "./calibres/Calibres.jsx";
+import {
+  claveMaquina, turnoPorHora, crearTurno, abrirParada, cerrarParada, cerrarTurno,
+  normalizarTurno, minutosParada, paradasPorMotivo, estadoMaquina,
+  contarPiezasTurno, contarDescartes, calcularOEEVivo, fmtDuracion,
+  turnoParaInicio, fusionarParadas,
+} from "./turnoVivo.js";
 
 const QR_CDN = "https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js";
 const FONTS = `@import url('https://fonts.googleapis.com/css2?family=Bebas+Neue&family=DM+Sans:wght@300;400;500;600&family=JetBrains+Mono:wght@400;600&display=swap');`;
@@ -134,6 +140,67 @@ function fbListenIncremental(path, cb, orderField, startAtValue) {
 async function fbGetAll(path) {
   const snap = await get(ref(_db, path));
   return snap.exists() ? snap.val() : {};
+}
+
+// ── Turno en vivo: hora del servidor + acciones ─────────────────────
+// La hora sale del servidor de Firebase (no del celular), así el operador y el
+// panel de Producción ven los mismos tiempos aunque los relojes difieran.
+let serverOffsetMs = 0;
+function ahoraServidor() { return Date.now() + serverOffsetMs; }
+
+function useAhora() {
+  const [ahora, setAhora] = useState(() => ahoraServidor());
+  useEffect(() => {
+    const id = setInterval(() => setAhora(ahoraServidor()), 1000);
+    return () => clearInterval(id);
+  }, []);
+  return ahora;
+}
+
+// Todas las acciones del turno van en una transacción: si dos dispositivos tocan
+// a la vez, Firebase reintenta sobre el valor más nuevo y no se pisan.
+// `fn(turnoActual)` devuelve { nuevo } para escribir, { error } para rechazar con
+// un mensaje, o null para no cambiar nada.
+async function tvTransaccion(maquina, fn) {
+  let rechazo = null;
+  const res = await runTransaction(ref(_db, `turnoVivo/${claveMaquina(maquina)}`), (cur) => {
+    rechazo = null;
+    const r = fn(normalizarTurno(cur));
+    if (r && r.error) { rechazo = r.error; return; }
+    if (!r || r.nuevo === undefined) return;
+    return r.nuevo;
+  });
+  if (rechazo) throw new Error(rechazo);
+  return normalizarTurno(res.snapshot.val());
+}
+
+const tvIniciar = (maquina, operario) => tvTransaccion(maquina, (t) => {
+  if (t && t.estado !== "cerrado") {
+    if (t.operario === operario) return null; // retoma el suyo
+    return { error: `Ya hay un turno en curso en esta máquina de ${t.operario}. Finalizalo primero.` };
+  }
+  const ahora = ahoraServidor();
+  return { nuevo: crearTurno({ maquina, operario, turno: turnoParaInicio(new Date(ahora)), ahora }) };
+});
+const tvParar = (maquina, motivo) => tvTransaccion(maquina, (t) => {
+  if (!t || t.estado === "cerrado") return null;
+  const n = abrirParada(t, motivo, ahoraServidor());
+  return n === t ? null : { nuevo: n };
+});
+const tvArrancar = (maquina) => tvTransaccion(maquina, (t) => {
+  if (!t || t.estado === "cerrado") return null;
+  const n = cerrarParada(t, ahoraServidor());
+  return n === t ? null : { nuevo: n };
+});
+async function tvFinalizar(maquina) {
+  let cerrado = null;
+  await tvTransaccion(maquina, (t) => {
+    cerrado = null;
+    if (!t || t.estado === "cerrado") return null; // ya estaba cerrado: no se vuelve a cerrar
+    cerrado = cerrarTurno(t, ahoraServidor());
+    return { nuevo: cerrado };
+  });
+  return cerrado;
 }
 
 // ── Exportar a Excel ────────────────────────────────────────────────
@@ -477,6 +544,7 @@ export default function App() {
   const [motivosScrap,      setMotivosScrap]      = useState([]);
   const [motivosPendiente,  setMotivosPendiente]  = useState([]);
   const [motivosFundicion,  setMotivosFundicion]  = useState([]);
+  const [turnosVivos,    setTurnosVivos]    = useState({});
   const [cargaCompleta,  setCargaCompleta]  = useState({ pedidos:false, mantenimientos:false, prodRegistros:false });
 
   useEffect(() => {
@@ -514,6 +582,10 @@ export default function App() {
       unsubs.push(fbListen("motivosPendiente", v => setMotivosPendiente(toArr(v))));
       unsubs.push(fbListen("motivosFundicion", v => setMotivosFundicion(toArr(v))));
       unsubs.push(fbListenIncremental("calidadRegistros", v => setCalidadRegistros(toArr(v)), "createdAt", dias(60)));
+      unsubs.push(fbListen("turnoVivo", v => setTurnosVivos(v || {})));
+      const offsetRef = ref(_db, ".info/serverTimeOffset");
+      onValue(offsetRef, s => { serverOffsetMs = s.val() || 0; });
+      unsubs.push(() => off(offsetRef));
 
       const doSeed = async () => {
         try {
@@ -642,11 +714,11 @@ export default function App() {
       <style>{FONTS}</style>
       <style>{CSS}</style>
       {view==="home"          && <HomeView          setView={setView} setSelMachine={setSelMachine} machines={machines} pedidos={pedidos} mantenimientos={mantenimientos} calidadRegistros={calidadRegistros} />}
-      {view==="puesto"        && <PuestoView        machineName={selMachine} machines={machines} insumos={insumos} machineInsumos={machineInsumos} addPedido={addPedido} pedidos={pedidos} addMantenimiento={addMantenimiento} addRegistro={addProdRegistro} registros={prodRegistros} setView={setView} tiposFalla={tiposFalla} operarios={prodOperarios} piezas={prodPiezas} motivos={prodMotivos} faqs={faqs} calidadPlantillas={calidadPlantillas} calidadRegistros={calidadRegistros} setCalidadRegistro={setCalidadRegistro} calidadDocumentos={calidadDocumentos} addDescarte={addDescarte} updateDescarte={updateDescarte} removeDescarte={removeDescarte} descartes={descartes} motivosScrap={motivosScrap} motivosPendiente={motivosPendiente} motivosFundicion={motivosFundicion} />}
+      {view==="puesto"        && <PuestoView        turnosVivos={turnosVivos} machineName={selMachine} machines={machines} insumos={insumos} machineInsumos={machineInsumos} addPedido={addPedido} pedidos={pedidos} addMantenimiento={addMantenimiento} addRegistro={addProdRegistro} registros={prodRegistros} setView={setView} tiposFalla={tiposFalla} operarios={prodOperarios} piezas={prodPiezas} motivos={prodMotivos} faqs={faqs} calidadPlantillas={calidadPlantillas} calidadRegistros={calidadRegistros} setCalidadRegistro={setCalidadRegistro} calidadDocumentos={calidadDocumentos} addDescarte={addDescarte} updateDescarte={updateDescarte} removeDescarte={removeDescarte} descartes={descartes} motivosScrap={motivosScrap} motivosPendiente={motivosPendiente} motivosFundicion={motivosFundicion} />}
       {view==="calidad"       && <CalidadView       setView={setView} operarios={prodOperarios} setOperarios={handleSetProdOperarios} plantillas={calidadPlantillas} addPlantilla={addCalidadPlantilla} removePlantilla={removeCalidadPlantilla} registros={calidadRegistros} updateRegistro={updateCalidadRegistro} documentos={calidadDocumentos} addDocumento={addCalidadDocumento} removeDocumento={removeCalidadDocumento} descartes={descartes} machines={machines} piezas={prodPiezas} />}
       {view==="panol"         && <PanolView         pedidos={pedidos} updatePedido={updatePedido} setView={setView} panolPin={panolPin} setPanolPin={handleSetPanolPin} machines={machines} setMachines={handleSetMachines} insumos={insumos} setInsumos={handleSetInsumos} machineInsumos={machineInsumos} setMachineInsumos={handleSetMachineInsumos} operarios={prodOperarios} setOperarios={handleSetProdOperarios} cargaCompleta={cargaCompleta} cargarHistorialCompleto={cargarHistorialCompleto} />}
       {view==="mantenimiento" && <MantenimientoView mantenimientos={mantenimientos} updateMantenimiento={updateMantenimiento} setView={setView} mantPin={mantPin} setMantPin={handleSetMantPin} tiposFalla={tiposFalla} setTiposFalla={handleSetTiposFalla} machines={machines} operarios={prodOperarios} setOperarios={handleSetProdOperarios} faqs={faqs} addFaq={addFaq} removeFaq={removeFaq} cargaCompleta={cargaCompleta} cargarHistorialCompleto={cargarHistorialCompleto} />}
-      {view==="produccion"    && <ProduccionView    registros={prodRegistros} addRegistro={addProdRegistro} setView={setView} prodPin={prodPin} setProdPin={handleSetProdPin} operarios={prodOperarios} setOperarios={handleSetProdOperarios} piezas={prodPiezas} setPiezas={handleSetProdPiezas} motivos={prodMotivos} setMotivos={handleSetProdMotivos} machines={machines} faqs={faqs} addFaq={addFaq} removeFaq={removeFaq} cargaCompleta={cargaCompleta} cargarHistorialCompleto={cargarHistorialCompleto} descartes={descartes} motivosScrap={motivosScrap} setMotivosScrap={handleSetMotivosScrap} motivosPendiente={motivosPendiente} setMotivosPendiente={handleSetMotivosPendiente} motivosFundicion={motivosFundicion} setMotivosFundicion={handleSetMotivosFundicion} />}
+      {view==="produccion"    && <ProduccionView    turnosVivos={turnosVivos} calidadRegistros={calidadRegistros} registros={prodRegistros} addRegistro={addProdRegistro} setView={setView} prodPin={prodPin} setProdPin={handleSetProdPin} operarios={prodOperarios} setOperarios={handleSetProdOperarios} piezas={prodPiezas} setPiezas={handleSetProdPiezas} motivos={prodMotivos} setMotivos={handleSetProdMotivos} machines={machines} faqs={faqs} addFaq={addFaq} removeFaq={removeFaq} cargaCompleta={cargaCompleta} cargarHistorialCompleto={cargarHistorialCompleto} descartes={descartes} motivosScrap={motivosScrap} setMotivosScrap={handleSetMotivosScrap} motivosPendiente={motivosPendiente} setMotivosPendiente={handleSetMotivosPendiente} motivosFundicion={motivosFundicion} setMotivosFundicion={handleSetMotivosFundicion} />}
     </>
   );
 }
@@ -941,7 +1013,7 @@ function CalidadColumna({ plantilla, registros, setRegistro, operario, maquina, 
     const vacio = {}; plantilla.campos.forEach(c => vacio[c.id] = c.tipo==="tapon" ? "" : (c.nominal!=="" && c.nominal!=null ? String(c.nominal) : ""));
     const nums = filas.map(f=>parseInt(f.numeroPieza)).filter(n=>!isNaN(n));
     const siguiente = nums.length ? Math.max(...nums)+1 : parseInt(numeroInicial);
-    guardar({ filas: [...filas, { numeroPieza: String(siguiente), valores: vacio, comentario: "" }] });
+    guardar({ filas: [...filas, { numeroPieza: String(siguiente), valores: vacio, comentario: "", at: new Date(ahoraServidor()).toISOString() }] });
     setAbiertaIdx(filas.length); // la recién agregada queda abierta; las demás se minimizan
   };
   const setValor = (idxFila, campoId, val) => {
@@ -1184,7 +1256,7 @@ function CalidadColumna({ plantilla, registros, setRegistro, operario, maquina, 
   );
 }
 
-function PuestoView({ machineName, machines, insumos, machineInsumos, addPedido, pedidos, addMantenimiento, addRegistro, registros, setView, tiposFalla, operarios, piezas, motivos, faqs, calidadPlantillas, calidadRegistros, setCalidadRegistro, calidadDocumentos, addDescarte, updateDescarte, removeDescarte, descartes, motivosScrap, motivosPendiente, motivosFundicion }) {
+function PuestoView({ turnosVivos, machineName, machines, insumos, machineInsumos, addPedido, pedidos, addMantenimiento, addRegistro, registros, setView, tiposFalla, operarios, piezas, motivos, faqs, calidadPlantillas, calidadRegistros, setCalidadRegistro, calidadDocumentos, addDescarte, updateDescarte, removeDescarte, descartes, motivosScrap, motivosPendiente, motivosFundicion }) {
   const [operador, setOperador] = useState(null);
   const [tab, setTab]           = useState("insumos");
   const [qtys, setQtys]         = useState({});
@@ -1193,6 +1265,7 @@ function PuestoView({ machineName, machines, insumos, machineInsumos, addPedido,
   const [tipoFalla, setTipoFalla] = useState("");
   const [descFalla, setDescFalla] = useState("");
   const [sentMant, setSentMant] = useState(false);
+  const [precarga, setPrecarga] = useState(null); // datos del turno en vivo para precargar la planilla de producción
 
   const machine  = machines.find(m => m.name === machineName) || { name: machineName, id: null };
 
@@ -1325,6 +1398,11 @@ function PuestoView({ machineName, machines, insumos, machineInsumos, addPedido,
           </div>
           <button onClick={() => setOperador(null)} style={{ background:"none", border:"1px solid #fed7aa", borderRadius:6, padding:"4px 10px", color:"#9a6000", cursor:"pointer", fontSize:12 }}>Cambiar operario</button>
         </div>
+        <TurnoEnVivoCard
+          machine={machine} operador={operador}
+          turno={turnosVivos?.[claveMaquina(machine.name)] || null}
+          calidadRegistros={calidadRegistros||[]} piezas={piezas||[]} descartes={descartes||[]} motivos={motivos||[]}
+          onFinalizado={(p) => { setPrecarga(p); setTab("produccion"); }} />
         <div style={{ display:"flex", flexWrap:"wrap", gap:8, marginBottom:20 }}>
           {[["insumos","📦 INSUMOS"],["mantenimiento","🔧 MANT."],["produccion","🏭 PROD."],["calidad","🧪 CALIDAD"],["instrumentos","📏 INSTRUMENTOS"],["documentacion","📄 DOCS"],["faq","❓ FAQ"]].map(([key,lbl]) => {
             const color = key==="insumos"?"var(--green)":key==="mantenimiento"?"#1d4ed8":key==="produccion"?ORANGE:key==="calidad"?"#7C3AED":key==="documentacion"?"#0E7490":"#6B7280";
@@ -1398,6 +1476,8 @@ function PuestoView({ machineName, machines, insumos, machineInsumos, addPedido,
             piezas={piezas}
             motivos={motivos}
             defaultMaquina={machine.name}
+            precarga={precarga}
+            onPrecargaUsada={() => setPrecarga(null)}
             registros={registros || []}
             addDescarte={addDescarte}
             updateDescarte={updateDescarte}
@@ -3741,10 +3821,116 @@ function DescartesView({ descartes, machines, piezas }) {
   );
 }
 
-function ProduccionView({ registros, addRegistro, setView, prodPin, setProdPin, operarios, setOperarios, piezas, setPiezas, motivos, setMotivos, machines, faqs, addFaq, removeFaq, cargaCompleta, cargarHistorialCompleto, descartes, motivosScrap, setMotivosScrap, motivosPendiente, setMotivosPendiente, motivosFundicion, setMotivosFundicion }) {
+// ── En vivo (panel de Producción): todas las máquinas con estado, piezas y OEE
+// del turno en curso. "Pantalla grande" es para dejarlo en un monitor de planta.
+function EnVivoView({ machines, turnosVivos, calidadRegistros, piezas, descartes }) {
+  const ahora = useAhora();
+  const [grande, setGrande] = useState(false);
+
+  const filas = machines.map(m => {
+    const turno  = normalizarTurno(turnosVivos?.[claveMaquina(m.name)]);
+    const estado = estadoMaquina(turno, ahora, TURNOS_CONFIG[turno?.turno]?.duracionMin || 510);
+    if (estado === "sin_turno") return { m, estado };
+    const { total, porPieza } = contarPiezasTurno(calidadRegistros, { maquina:m.name, inicio:turno.inicio });
+    const malos  = contarDescartes(descartes, { maquina:m.name, inicio:turno.inicio });
+    const vivo   = calcularOEEVivo({ inicio:turno.inicio, ahora, paradas:turno.paradas, porPieza, piezasCfg:piezas, maquina:m.name, descartes:malos });
+    const ultima = turno.paradas[turno.paradas.length - 1];
+    return { m, turno, estado, total, porPieza, vivo, abierta: ultima && ultima.fin == null ? ultima : null };
+  });
+  const orden = { parada:0, sin_cerrar:1, produciendo:2, sin_turno:3 };
+  const ordenadas = [...filas].sort((a, b) => orden[a.estado] - orden[b.estado] || a.m.name.localeCompare(b.m.name));
+  const cuenta = (e) => filas.filter(f => f.estado === e).length;
+
+  const entrarGrande = () => {
+    setGrande(true);
+    try { const p = document.documentElement.requestFullscreen?.(); p?.catch?.(() => {}); } catch { /* sin pantalla completa: queda la capa igual */ }
+  };
+  const salirGrande = () => {
+    setGrande(false);
+    try { if (document.fullscreenElement) { const p = document.exitFullscreen?.(); p?.catch?.(() => {}); } } catch { /* nada */ }
+  };
+
+  const colorEstado = { produciendo:"#16a34a", parada:"#EF4444", sin_cerrar:"#f59e0b", sin_turno:"#9CA3AF" };
+  const textoEstado = { produciendo:"FUNCIONANDO", parada:"PARADA", sin_cerrar:"SIN CERRAR", sin_turno:"SIN TURNO" };
+
+  const tarjeta = (f) => {
+    const c = colorEstado[f.estado];
+    if (f.estado === "sin_turno") return (
+      <div key={f.m.id || f.m.name} style={{ background:"var(--surface)", border:"1px solid var(--border)", borderRadius:14, padding:grande?"16px 18px":"10px 14px", display:"flex", justifyContent:"space-between", alignItems:"center", opacity:0.75 }}>
+        <span style={{ fontFamily:"'Bebas Neue'", fontSize:grande?26:18, letterSpacing:1, color:"var(--muted)" }}>{f.m.name}</span>
+        <span style={{ fontSize:grande?15:12, fontWeight:700, color:c, letterSpacing:1 }}>● SIN TURNO</span>
+      </div>
+    );
+    const piezasEnCurso = Object.keys(f.porPieza).join(" · ");
+    return (
+      <div key={f.m.id || f.m.name} style={{ background:"var(--surface)", border:`2px solid ${c}`, borderRadius:16, padding:grande?"18px 20px":"12px 14px", display:"flex", flexDirection:"column", gap:8 }}>
+        <div style={{ display:"flex", justifyContent:"space-between", alignItems:"flex-start", gap:8 }}>
+          <div style={{ minWidth:0 }}>
+            <div style={{ fontFamily:"'Bebas Neue'", fontSize:grande?32:22, letterSpacing:1, color:"var(--text)", lineHeight:1.1 }}>{f.m.name}</div>
+            <div style={{ fontSize:grande?15:11, color:"var(--muted)", marginTop:2 }}>👷 {f.turno.operario} · {f.turno.turno} · hace {fmtDuracion(ahora - f.turno.inicio)}</div>
+          </div>
+          <span style={{ background:`${c}1f`, border:`1px solid ${c}`, color:c, borderRadius:999, padding:grande?"6px 14px":"4px 10px", fontFamily:"'Bebas Neue'", fontSize:grande?20:14, letterSpacing:2, whiteSpace:"nowrap" }}>● {textoEstado[f.estado]}</span>
+        </div>
+        {piezasEnCurso && <div style={{ fontFamily:"'JetBrains Mono'", fontSize:grande?16:12, fontWeight:700, color:"var(--text)" }}>{piezasEnCurso}</div>}
+        <div style={{ display:"grid", gridTemplateColumns:"1fr 1fr", gap:8 }}>
+          <div style={{ background:"var(--surface2)", borderRadius:12, padding:"8px", textAlign:"center" }}>
+            <div style={{ fontSize:10, color:"var(--muted)", fontWeight:700, letterSpacing:1 }}>PIEZAS</div>
+            <div style={{ fontFamily:"'Bebas Neue'", fontSize:grande?64:38, lineHeight:1.05, color:"var(--text)" }}>{f.total}</div>
+          </div>
+          <div style={{ background:"var(--surface2)", borderRadius:12, padding:"8px", textAlign:"center" }}>
+            <div style={{ fontSize:10, color:"var(--muted)", fontWeight:700, letterSpacing:1 }}>OEE</div>
+            <div style={{ fontFamily:"'Bebas Neue'", fontSize:grande?64:38, lineHeight:1.05, color:colorOeeVivo(f.vivo.oee) }}>{f.vivo.oee==null ? "—" : `${Math.round(f.vivo.oee*100)}%`}</div>
+          </div>
+        </div>
+        {f.estado === "parada" && f.abierta && (
+          <div style={{ background:"#fef2f2", border:"1px solid #fecaca", borderRadius:10, padding:"8px 12px", display:"flex", justifyContent:"space-between", alignItems:"center", gap:8 }}>
+            <span style={{ fontSize:grande?18:13, fontWeight:700, color:"var(--text)" }}>{f.abierta.motivo}</span>
+            <span style={{ fontFamily:"'JetBrains Mono'", fontSize:grande?24:16, fontWeight:600, color:"#EF4444" }}>{fmtDuracion(ahora - f.abierta.inicio)}</span>
+          </div>
+        )}
+        {f.estado === "sin_cerrar" && (
+          <div style={{ background:"#fffbeb", border:"1px solid #fde68a", borderRadius:10, padding:"8px 12px", fontSize:grande?15:12, color:"#92400e" }}>El operador no finalizó este turno.</div>
+        )}
+      </div>
+    );
+  };
+
+  const encabezado = (
+    <div style={{ display:"flex", justifyContent:"space-between", alignItems:"center", flexWrap:"wrap", gap:10, marginBottom:14 }}>
+      <div>
+        <div style={{ fontFamily:"'JetBrains Mono'", fontSize:grande?44:26, fontWeight:600, color:"var(--text)", lineHeight:1 }}>{new Date(ahora).toLocaleTimeString("es-AR", { hour12:false })}</div>
+        <div style={{ fontSize:grande?16:12, marginTop:6, display:"flex", gap:14, flexWrap:"wrap", fontWeight:700 }}>
+          <span style={{ color:"#16a34a" }}>● {cuenta("produciendo")} andando</span>
+          <span style={{ color:"#EF4444" }}>● {cuenta("parada")} paradas</span>
+          {cuenta("sin_cerrar") > 0 && <span style={{ color:"#f59e0b" }}>● {cuenta("sin_cerrar")} sin cerrar</span>}
+          <span style={{ color:"#9CA3AF" }}>● {cuenta("sin_turno")} sin turno</span>
+        </div>
+      </div>
+      {grande
+        ? <button onClick={salirGrande} style={{ background:"var(--surface)", border:"1px solid var(--border)", borderRadius:10, padding:"10px 18px", color:"var(--muted)", fontSize:15, fontWeight:600, cursor:"pointer" }}>✕ Salir</button>
+        : <button onClick={entrarGrande} style={{ background:"var(--surface)", border:`1px solid ${ORANGE}`, borderRadius:10, padding:"9px 14px", color:ORANGE, fontFamily:"'Bebas Neue'", fontSize:15, letterSpacing:1, cursor:"pointer" }}>📺 PANTALLA GRANDE</button>}
+    </div>
+  );
+
+  const grilla = (
+    <div style={{ display:"grid", gridTemplateColumns:`repeat(auto-fill, minmax(${grande?340:250}px, 1fr))`, gap:grande?16:10 }}>
+      {ordenadas.map(tarjeta)}
+    </div>
+  );
+
+  if (grande) return (
+    <div style={{ position:"fixed", inset:0, zIndex:9999, background:"var(--page-bg)", overflowY:"auto", padding:"20px" }}>
+      {encabezado}
+      {grilla}
+    </div>
+  );
+  return <div>{encabezado}{grilla}</div>;
+}
+
+function ProduccionView({ turnosVivos, calidadRegistros, registros, addRegistro, setView, prodPin, setProdPin, operarios, setOperarios, piezas, setPiezas, motivos, setMotivos, machines, faqs, addFaq, removeFaq, cargaCompleta, cargarHistorialCompleto, descartes, motivosScrap, setMotivosScrap, motivosPendiente, setMotivosPendiente, motivosFundicion, setMotivosFundicion }) {
   const [authMode, setAuthMode]             = useState(null);
   const [loggedOperario, setLoggedOperario] = useState(null);
-  const [mainTab, setMainTab]       = useState("inicio");
+  const [mainTab, setMainTab]       = useState("envivo");
   const isLogged = authMode !== null;
 
   const salir = () => { setAuthMode(null); setLoggedOperario(null); setView("home"); };
@@ -3768,6 +3954,7 @@ function ProduccionView({ registros, addRegistro, setView, prodPin, setProdPin, 
   );
 
   const tabs = [
+    { key:"envivo",    label:"🔴 EN VIVO" },
     { key:"inicio",    label:"🏠 INICIO" },
     { key:"registros", label:"📋 REGISTROS" },
     { key:"oee",       label:"📊 OEE" },
@@ -3804,6 +3991,7 @@ function ProduccionView({ registros, addRegistro, setView, prodPin, setProdPin, 
           ))}
         </div>
 
+        {mainTab==="envivo"    && <EnVivoView machines={machines} turnosVivos={turnosVivos||{}} calidadRegistros={calidadRegistros||[]} piezas={piezas||[]} descartes={descartes||[]} />}
         {mainTab==="inicio"    && <InicioProduccionView registros={registros} machines={machines} piezas={piezas} cargaCompleta={cargaCompleta} cargarHistorialCompleto={cargarHistorialCompleto} />}
         {mainTab==="registros" && <RegistrosView registros={registros} operarios={operarios} machines={machines} piezas={piezas} cargaCompleta={cargaCompleta} cargarHistorialCompleto={cargarHistorialCompleto} />}
         {mainTab==="oee"       && <OeeDashboardView registros={registros} machines={machines} piezas={piezas} cargaCompleta={cargaCompleta} cargarHistorialCompleto={cargarHistorialCompleto} />}
@@ -4524,7 +4712,7 @@ function DescarteModal({ modal, onClose, motivosScrap, motivosPendiente, motivos
   );
 }
 
-function NuevaCargaView({ addRegistro, operario, machines, piezas, motivos, defaultMaquina, addDescarte, updateDescarte, removeDescarte, descartes, motivosScrap, motivosPendiente, motivosFundicion }) {
+function NuevaCargaView({ precarga, onPrecargaUsada, addRegistro, operario, machines, piezas, motivos, defaultMaquina, addDescarte, updateDescarte, removeDescarte, descartes, motivosScrap, motivosPendiente, motivosFundicion }) {
   const [sent,     setSent]     = useState(false);
   const [modalDescarte, setModalDescarte] = useState(null); // { categoria, piezaNumero }
 
@@ -4577,6 +4765,17 @@ function NuevaCargaView({ addRegistro, operario, machines, piezas, motivos, defa
   useEffect(() => {
     setParadas(motivos.map(m => ({ motivo:m, minutos:"" })));
   }, [motivos]);
+
+  // Viene de "Finalizar turno" (turno en vivo): deja la fecha, el turno y los
+  // minutos de parada por motivo ya cargados. Sigue siendo editable.
+  useEffect(() => {
+    if (!precarga) return;
+    if (precarga.fecha) setFecha(precarga.fecha);
+    if (precarga.turno && precarga.turno !== turno && TURNOS_CONFIG[precarga.turno]) handleTurnoChange(precarga.turno);
+    setParadas(prev => fusionarParadas(prev, motivos, precarga.paradas));
+    if (onPrecargaUsada) onPrecargaUsada();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [precarga]);
 
   useEffect(() => {
     if (formErrors.length > 0) setFormErrors([]);
@@ -5121,8 +5320,165 @@ function ProdConfigView({ prodPin, setProdPin, operarios, setOperarios, piezas, 
 }
 
 // ── Vista de producción desde el puesto: cargar + ver turnos anteriores ──
-function PuestoProduccionView({ addRegistro, operario, machines, piezas, motivos, defaultMaquina, registros, addDescarte, updateDescarte, removeDescarte, descartes, motivosScrap, motivosPendiente, motivosFundicion }) {
+// ── Turno en vivo (lado operador): reloj real, iniciar / parar / finalizar,
+// piezas del turno (cada fila cargada en una planilla de Calidad es una pieza)
+// y OEE en vivo. Todo el estado vive en Firebase (turnoVivo/{máquina}), así que
+// si se recarga la pantalla o se cambia de celular el turno sigue corriendo.
+const colorOeeVivo = (v) => v==null ? "var(--muted)" : v>=0.75 ? "#16a34a" : v>=0.5 ? "#f59e0b" : "#EF4444";
+const fmtHoraMs = (ms) => new Date(ms).toLocaleTimeString("es-AR", { hour:"2-digit", minute:"2-digit", hour12:false });
+
+function TurnoEnVivoCard({ machine, operador, turno: turnoRaw, calidadRegistros, piezas, descartes, motivos, onFinalizado }) {
+  const ahora = useAhora();
+  const [ocupado, setOcupado]     = useState(false);
+  const [error, setError]         = useState("");
+  const [hojaParar, setHojaParar] = useState(false);
+
+  const maquina  = machine.name;
+  const turno    = normalizarTurno(turnoRaw);
+  const duracion = TURNOS_CONFIG[turno?.turno]?.duracionMin || 510;
+  const estado   = estadoMaquina(turno, ahora, duracion);
+  const activo   = estado !== "sin_turno";
+  const { total, porPieza } = activo ? contarPiezasTurno(calidadRegistros, { maquina, inicio: turno.inicio }) : { total:0, porPieza:{} };
+  const malos    = activo ? contarDescartes(descartes, { maquina, inicio: turno.inicio }) : 0;
+  const vivo     = activo ? calcularOEEVivo({ inicio:turno.inicio, ahora, paradas:turno.paradas, porPieza, piezasCfg:piezas, maquina, descartes:malos }) : null;
+  const ultima   = turno?.paradas?.[turno.paradas.length - 1];
+  const abierta  = ultima && ultima.fin == null ? ultima : null;
+
+  const correr = async (fn) => {
+    if (ocupado) return;
+    setOcupado(true); setError("");
+    try { await fn(); } catch (e) { setError(e?.message || "No se pudo completar. Probá de nuevo."); }
+    setOcupado(false);
+  };
+
+  const iniciar = () => correr(() => tvIniciar(maquina, operador?.numero || "—"));
+  const arrancar = () => correr(() => tvArrancar(maquina));
+  const elegirMotivo = (m) => { setHojaParar(false); correr(() => tvParar(maquina, m)); };
+  const finalizar = () => {
+    if (!window.confirm(`¿Finalizar el turno?\n\n• ${total} pieza${total===1?"":"s"}\n• ${Math.round(vivo.paradaMin)} min parado\n\nSe abre la planilla de producción con las paradas ya cargadas.`)) return;
+    correr(async () => {
+      const cerrado = await tvFinalizar(maquina);
+      if (!cerrado) return;
+      const d = new Date(cerrado.inicio);
+      const fecha = `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}`;
+      onFinalizado({ fecha, turno: cerrado.turno, paradas: paradasPorMotivo(cerrado.paradas, cerrado.cerradoAt) });
+    });
+  };
+
+  const btn = (bg, extra) => ({ background:bg, border:"none", borderRadius:12, padding:"15px 10px", fontFamily:"'Bebas Neue'", fontSize:19, letterSpacing:2, color:"white", cursor:ocupado?"default":"pointer", opacity:ocupado?0.6:1, ...extra });
+  const enParada = estado === "parada";
+  const badge = estado==="sin_turno" ? { t:"SIN TURNO", c:"#6B7280" }
+    : enParada ? { t:"PARADA", c:"#EF4444" }
+    : estado==="sin_cerrar" ? { t:"SIN CERRAR", c:"#f59e0b" }
+    : { t:"FUNCIONANDO", c:"#16a34a" };
+  const metrica = { background:"var(--surface2)", borderRadius:12, padding:"10px 12px", textAlign:"center" };
+  const rotulo  = { fontSize:10, color:"var(--muted)", fontWeight:700, letterSpacing:1, textTransform:"uppercase" };
+
+  return (
+    <div style={{ background:"var(--surface)", border:`2px solid ${badge.c}55`, borderRadius:16, padding:"14px 16px", marginBottom:16 }}>
+      <div style={{ display:"flex", justifyContent:"space-between", alignItems:"center", gap:10 }}>
+        <div>
+          <div style={{ fontFamily:"'JetBrains Mono'", fontSize:30, fontWeight:600, color:"var(--text)", lineHeight:1 }}>
+            {new Date(ahora).toLocaleTimeString("es-AR", { hour12:false })}
+          </div>
+          <div style={{ fontSize:11, color:"var(--muted)", marginTop:4, textTransform:"capitalize" }}>
+            {new Date(ahora).toLocaleDateString("es-AR", { weekday:"long", day:"numeric", month:"long" })}
+          </div>
+        </div>
+        <span style={{ background:`${badge.c}1f`, border:`1px solid ${badge.c}`, color:badge.c, borderRadius:999, padding:"6px 14px", fontFamily:"'Bebas Neue'", fontSize:16, letterSpacing:2 }}>● {badge.t}</span>
+      </div>
+
+      {!activo && (
+        <div style={{ marginTop:14 }}>
+          <div style={{ fontSize:13, color:"var(--muted)", marginBottom:10 }}>No hay un turno en curso en {maquina}. Iniciá el turno para empezar a contar piezas y OEE.</div>
+          <button onClick={iniciar} disabled={ocupado} style={btn("#16a34a", { width:"100%", fontSize:22 })}>▶ INICIAR TURNO</button>
+        </div>
+      )}
+
+      {activo && (
+        <>
+          <div style={{ fontSize:12, color:"var(--muted)", marginTop:10 }}>
+            Turno {turno.turno} · desde {fmtHoraMs(turno.inicio)} · hace {fmtDuracion(ahora - turno.inicio)}
+          </div>
+          <div style={{ display:"grid", gridTemplateColumns:"1fr 1fr", gap:10, marginTop:10 }}>
+            <div style={metrica}>
+              <div style={rotulo}>Piezas</div>
+              <div style={{ fontFamily:"'Bebas Neue'", fontSize:44, color:"var(--text)", lineHeight:1.1 }}>{total}</div>
+            </div>
+            <div style={metrica}>
+              <div style={rotulo}>OEE ahora</div>
+              <div style={{ fontFamily:"'Bebas Neue'", fontSize:44, color:colorOeeVivo(vivo.oee), lineHeight:1.1 }}>{vivo.oee==null ? "—" : `${Math.round(vivo.oee*100)}%`}</div>
+            </div>
+          </div>
+          <div style={{ fontSize:11, color:"var(--muted)", marginTop:8, textAlign:"center" }}>
+            {total===0 ? "Cargá la primera pieza en Calidad para ver el OEE."
+              : vivo.sinDatosDeCiclo ? "Falta el tiempo de ciclo de la pieza (Producción → Config → Piezas)."
+              : vivo.realPorPiezaSeg && vivo.teoricoPorPiezaSeg ? `Real por pieza ${fmtDuracion(vivo.realPorPiezaSeg*1000)} · Teórico ${fmtDuracion(vivo.teoricoPorPiezaSeg*1000)}`
+              : ""}
+            {vivo.paradaMin >= 1 ? ` · Parado ${Math.round(vivo.paradaMin)} min` : ""}
+          </div>
+
+          {enParada && abierta && (
+            <div style={{ marginTop:12, background:"#fef2f2", border:"1px solid #fecaca", borderRadius:12, padding:"10px 14px", display:"flex", justifyContent:"space-between", alignItems:"center", gap:8 }}>
+              <div>
+                <div style={{ fontSize:10, color:"#EF4444", fontWeight:700, letterSpacing:1, textTransform:"uppercase" }}>Motivo de la parada</div>
+                <div style={{ fontSize:15, fontWeight:700, color:"var(--text)" }}>{abierta.motivo}</div>
+              </div>
+              <div style={{ fontFamily:"'JetBrains Mono'", fontSize:22, fontWeight:600, color:"#EF4444" }}>{fmtDuracion(ahora - abierta.inicio)}</div>
+            </div>
+          )}
+          {estado==="sin_cerrar" && (
+            <div style={{ marginTop:12, background:"#fffbeb", border:"1px solid #fde68a", borderRadius:12, padding:"10px 14px", fontSize:13, color:"#92400e" }}>
+              Este turno quedó abierto hace {fmtDuracion(ahora - turno.inicio)}. Finalizalo para cargar la planilla.
+            </div>
+          )}
+
+          <div style={{ display:"flex", gap:10, marginTop:12 }}>
+            {estado==="produciendo" && (
+              <>
+                <button onClick={() => setHojaParar(true)} disabled={ocupado} style={btn(ORANGE, { flex:1 })}>⏸ PARAR MÁQUINA</button>
+                <button onClick={finalizar} disabled={ocupado} style={btn("#374151", { flex:1 })}>■ FINALIZAR TURNO</button>
+              </>
+            )}
+            {enParada && (
+              <>
+                <button onClick={arrancar} disabled={ocupado} style={btn("#16a34a", { flex:2, fontSize:22 })}>▶ ARRANCAR</button>
+                <button onClick={finalizar} disabled={ocupado} style={btn("#374151", { flex:1, fontSize:15 })}>■ FINALIZAR</button>
+              </>
+            )}
+            {estado==="sin_cerrar" && (
+              <button onClick={finalizar} disabled={ocupado} style={btn("#374151", { flex:1 })}>■ FINALIZAR TURNO</button>
+            )}
+          </div>
+        </>
+      )}
+
+      {error && <div style={{ marginTop:10, color:"#EF4444", fontSize:13, padding:"8px 12px", background:"#FEE2E2", borderRadius:8 }}>⚠️ {error}</div>}
+
+      {hojaParar && (
+        <div onClick={() => !ocupado && setHojaParar(false)} style={{ position:"fixed", inset:0, background:"rgba(0,0,0,0.45)", zIndex:9998, display:"flex", alignItems:"flex-end", justifyContent:"center" }}>
+          <div onClick={e => e.stopPropagation()} style={{ background:"var(--surface)", width:"100%", maxWidth:540, maxHeight:"80vh", overflowY:"auto", borderRadius:"20px 20px 0 0", padding:"18px 16px 24px" }}>
+            <div style={{ fontFamily:"'Bebas Neue'", fontSize:24, letterSpacing:2, color:ORANGE, marginBottom:4 }}>¿POR QUÉ PARÁS?</div>
+            <div style={{ fontSize:12, color:"var(--muted)", marginBottom:12 }}>Elegí el motivo. El cronómetro de la parada arranca ahora.</div>
+            <div style={{ display:"flex", flexDirection:"column", gap:8 }}>
+              {motivos.map(m => (
+                <button key={m} onClick={() => elegirMotivo(m)} disabled={ocupado}
+                  style={{ background:"var(--surface2)", border:"1px solid var(--border)", borderRadius:12, padding:"16px", textAlign:"left", fontFamily:"'DM Sans'", fontSize:16, fontWeight:600, color:"var(--text)", cursor:"pointer" }}>
+                  {m}
+                </button>
+              ))}
+            </div>
+            <button onClick={() => setHojaParar(false)} style={{ width:"100%", marginTop:12, background:"none", border:"1px solid var(--border)", borderRadius:12, padding:"13px", color:"var(--muted)", fontSize:14, cursor:"pointer" }}>Cancelar</button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function PuestoProduccionView({ precarga, onPrecargaUsada, addRegistro, operario, machines, piezas, motivos, defaultMaquina, registros, addDescarte, updateDescarte, removeDescarte, descartes, motivosScrap, motivosPendiente, motivosFundicion }) {
   const [subTab, setSubTab] = useState("cargar");
+  useEffect(() => { if (precarga) setSubTab("cargar"); }, [precarga]);
 
   // Últimos 2 turnos de esta máquina
   const turnosOrden = ["Mañana","Tarde","Noche"];
@@ -5169,7 +5525,7 @@ function PuestoProduccionView({ addRegistro, operario, machines, piezas, motivos
       </div>
 
       {subTab==="cargar" && (
-        <NuevaCargaView addRegistro={addRegistro} operario={operario} machines={machines} piezas={piezas} motivos={motivos} defaultMaquina={defaultMaquina}
+        <NuevaCargaView precarga={precarga} onPrecargaUsada={onPrecargaUsada} addRegistro={addRegistro} operario={operario} machines={machines} piezas={piezas} motivos={motivos} defaultMaquina={defaultMaquina}
           addDescarte={addDescarte} updateDescarte={updateDescarte} removeDescarte={removeDescarte} descartes={descartes||[]}
           motivosScrap={motivosScrap} motivosPendiente={motivosPendiente} motivosFundicion={motivosFundicion} />
       )}
