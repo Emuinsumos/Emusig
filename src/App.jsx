@@ -5410,9 +5410,9 @@ function TurnoEnVivoCard({ machine, operador, turno: turnoRaw, calidadRegistros,
               <div style={{ fontFamily:"'Bebas Neue'", fontSize:44, color:colorOeeVivo(vivo.oee), lineHeight:1.1 }}>{vivo.oee==null ? "—" : `${Math.round(vivo.oee*100)}%`}</div>
             </div>
           </div>
-          <div style={{ fontSize:11, color:"var(--muted)", marginTop:8, textAlign:"center" }}>
+          <div style={{ fontSize:vivo.sinDatosDeCiclo?13:11, fontWeight:vivo.sinDatosDeCiclo?700:400, color:vivo.sinDatosDeCiclo?"#b45309":"var(--muted)", marginTop:8, textAlign:"center" }}>
             {total===0 ? "Cargá la primera pieza en Calidad para ver el OEE."
-              : vivo.sinDatosDeCiclo ? "Falta el tiempo de ciclo de la pieza (Producción → Config → Piezas)."
+              : vivo.sinDatosDeCiclo ? `⚠️ Falta el tiempo de ciclo de ${vivo.sinCiclo.join(", ")} en ${maquina}. Cargalo en Producción → Config → Piezas.`
               : vivo.realPorPiezaSeg && vivo.teoricoPorPiezaSeg ? `Real por pieza ${fmtDuracion(vivo.realPorPiezaSeg*1000)} · Teórico ${fmtDuracion(vivo.teoricoPorPiezaSeg*1000)}`
               : ""}
             {vivo.paradaMin >= 1 ? ` · Parado ${Math.round(vivo.paradaMin)} min` : ""}

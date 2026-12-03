@@ -101,6 +101,10 @@ export function contarDescartes(descartes, { maquina, inicio }) {
   return (descartes || []).filter(d => d.maquina === maquina && aMs(d.createdAt) >= inicio).length;
 }
 
+// "F09-245", "f09245" y "F09 245" son la misma pieza: en Calidad el código se guarda
+// en mayúsculas y en Config → Piezas tal cual se escribió.
+const normCodigo = (s) => String(s ?? "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+
 export function calcularOEEVivo({ inicio, ahora, paradas, porPieza, piezasCfg, maquina, descartes }) {
   const planificadoMin = Math.max(0, (ahora - inicio) / MIN);
   const paradaMin = minutosParada(paradas, ahora);
@@ -108,10 +112,12 @@ export function calcularOEEVivo({ inicio, ahora, paradas, porPieza, piezasCfg, m
   const disponibilidad = planificadoMin > 0 ? disponibleMin / planificadoMin : 0;
 
   let piezas = 0, tiempoIdealSeg = 0;
+  const sinCiclo = [];
   Object.entries(porPieza || {}).forEach(([codigo, n]) => {
     piezas += n;
-    const cfg = (piezasCfg || []).find(pz => pz.numero === codigo && pz.maquina === maquina);
+    const cfg = (piezasCfg || []).find(pz => pz.maquina === maquina && normCodigo(pz.numero) === normCodigo(codigo));
     const ciclo = cfg?.tiempoCiclo ? parseFloat(cfg.tiempoCiclo) : 0;
+    if (!ciclo) sinCiclo.push(codigo);
     tiempoIdealSeg += n * ciclo;
   });
 
@@ -123,7 +129,7 @@ export function calcularOEEVivo({ inicio, ahora, paradas, porPieza, piezasCfg, m
 
   return {
     planificadoMin, paradaMin, disponibleMin, disponibilidad, rendimiento, calidad, oee,
-    piezas, sinDatosDeCiclo,
+    piezas, sinDatosDeCiclo, sinCiclo,
     realPorPiezaSeg: piezas > 0 ? (disponibleMin * 60) / piezas : null,
     teoricoPorPiezaSeg: piezas > 0 && tiempoIdealSeg > 0 ? tiempoIdealSeg / piezas : null,
   };
